@@ -1,0 +1,8 @@
+fastapi==0.115.6
+uvicorn==0.32.1
+python-multipart==0.0.20
+paddlepaddle==3.0.0
+paddleocr==2.10.0
+pymupdf
+pillow-heif
+numpy==1.26.4

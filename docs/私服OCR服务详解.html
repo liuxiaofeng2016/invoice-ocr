@@ -1,0 +1,832 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>私服OCR服务详解 · zmciv-ocr @ 37.80</title><style>
+body{font-family:"Microsoft YaHei",Segoe UI,sans-serif;margin:0;background:#f5f7fa;color:#2c3e50;line-height:1.75}
+.wrap{max-width:1080px;margin:0 auto;padding:24px 32px 80px}
+header{background:linear-gradient(135deg,#1a3a5c,#2c6e9e);color:#fff;padding:28px 32px;border-radius:0 0 14px 14px}
+header h1{margin:0 0 8px;font-size:26px}
+header .meta{font-size:13px;opacity:.92}
+h2{border-left:5px solid #2c6e9e;padding-left:12px;margin:40px 0 14px;font-size:21px;color:#1a3a5c}
+h3{margin:22px 0 8px;font-size:16px;color:#2c6e9e}
+table.t{border-collapse:collapse;width:100%;margin:10px 0 16px;background:#fff;font-size:13.5px}
+table.t th{background:#2c6e9e;color:#fff;padding:7px 10px;text-align:left}
+table.t td{border:1px solid #d8e1ea;padding:7px 10px;vertical-align:top}
+table.t tr:nth-child(even){background:#f2f6fa}
+pre.code{background:#1e2530;color:#d8e2f0;padding:14px 16px;border-radius:8px;overflow-x:auto;
+  font-family:Consolas,Menlo,monospace;font-size:12.5px;line-height:1.55;margin:6px 0 4px}
+.codehead{display:inline-block;background:#33445a;color:#fff;font-size:12px;padding:3px 10px;
+  border-radius:6px 6px 0 0;margin-top:12px;font-family:Consolas,monospace}
+.codenote{background:#fff8e1;border:1px solid #ecd9a0;border-radius:0 0 6px 6px;padding:6px 10px;font-size:12.5px;margin:-2px 0 12px}
+div.warn{background:#fdecea;border-left:4px solid #c0392b;padding:10px 14px;border-radius:6px;margin:12px 0;font-size:13.5px}
+div.flow{background:#eaf3fb;border:1px solid #bcd8ee;border-radius:8px;padding:12px 16px;margin:12px 0;font-size:13.5px}
+code{background:#eef2f6;padding:1px 6px;border-radius:4px;font-family:Consolas,monospace;font-size:13px}
+pre.code code{background:none;padding:0}
+.toc{background:#fff;border:1px solid #d8e1ea;border-radius:8px;padding:14px 22px;margin:18px 0;font-size:14px}
+.toc a{color:#2c6e9e;text-decoration:none}
+.toc a:hover{text-decoration:underline}
+li{margin:3px 0}
+</style></head><body><header><h1>私服 OCR 服务详解（zmciv-ocr @ 192.168.37.80）</h1><div class="meta">版本：extract.py ff7f6c658ad4b27d… · main.py ad4be7e0fafdb949… ｜ paddleocr 2.10.0 / paddlepaddle 3.0.0（PP-OCRv4 mobile） ｜ 生成日期：2026-11-26 ｜ 代码块全部取自线上同版源码</div></header><div class="wrap"><div class="toc"><b>目录</b>：<a href="#s1">一、系统概览</a> · <a href="#s2">二、部署与运行时</a> · <a href="#s3">三、对外接口</a> · <a href="#s4">四、识别管线 recognize()</a> · <a href="#s5">五、票种判定</a> · <a href="#s6">六、字段提取与映射</a> · <a href="#s7">七、2026-11-26 训练实录</a> · <a href="#s8">八、质量保障与训练闭环</a> · <a href="#s9">九、已知边界与遗留</a> · <a href="#s10">十、运维速查</a></div><h2 id="s1">一、系统概览</h2>
+<p>私服 OCR（zmciv-ocr）是替代原厂云端 Glority OCR 的本地发票识别服务：<b>PaddleOCR 只负责把图变成文字</b>（检测+识别），<b>发票类型判断、字段提取、明细表格解析全部是代码规则</b>。对外暴露 4 个 HTTP 接口，响应结构与云端 Glority / 票税宝 PSB 完全兼容，OA 协同票据管理插件（zmciv/lexmisciv）只需把 <code>PS_ADDRESS</code> 指过来即可切换，无需改插件逻辑。</p>
+<div class="flow">OA 插件 zmciv（PS_KEY=ocr，PS_ADDRESS=http://192.168.37.80:30096）&nbsp;→&nbsp; <b>FastAPI</b> main.py（4 个端点 + 参数归一）&nbsp;→&nbsp; <b>recognize()</b> extract.py（载体分流：XML / OFD / PDF文本层 / 图片OCR）&nbsp;→&nbsp; PaddleOCR PP-OCRv4 mobile（仅图片路径）+ 规则提取&nbsp;→&nbsp; <b>_normalize_glority_body</b>（details 按插件字段映射输出，大小写别名双写）&nbsp;→&nbsp; 插件确认票据弹窗回填</div>
+<h3>1.1 环境矩阵</h3>
+<table class="t "><thead><tr><th>环境</th><th>形态</th><th>地址 / 位置</th><th>状态</th></tr></thead><tbody><tr><td>生产 OCR（现役）</td><td>Ubuntu 26.04 · 32C/32G · conda py3.12</td><td>192.168.37.80:30096，<code>/opt/zmciv-ocr</code>，systemd <code>zmciv-ocr</code></td><td>在线，本文档所述版本</td></tr><tr><td>OA 测试机便携包</td><td>Windows 便携包（Python 3.12 + poppler + models）</td><td>192.168.13.145 <code>C:\zmciv-ocr</code>，计划任务 zmciv-ocr</td><td>备选，本机 1 vCPU 不推荐长期用</td></tr><tr><td>OA 生产机</td><td>同便携包 + 授权 jar（v4 部署包）</td><td>192.168.0.134</td><td>部署物料已备</td></tr><tr><td>旧 K8S v2（RapidOCR）</td><td>Deployment invoice-ocr-v2</td><td>192.168.37.133:30096</td><td>已被 37.80 取代</td></tr></tbody></table>
+<p>当前版本指纹：<code>extract.py = ff7f6c658ad4b27d…</code>，<code>main.py = ad4be7e0fafdb949…</code>（paddleocr 2.10.0 + paddlepaddle 3.0.0，PP-OCRv4 mobile det/rec）。</p>
+<h2 id="s2">二、部署与运行时（37.80 实录）</h2>
+<p>服务以 systemd 常驻，unit 文件全文如下（<code>/etc/systemd/system/zmciv-ocr.service</code>）：</p>
+<div class="codehead">/etc/systemd/system/zmciv-ocr.service</div><pre class="code">[Unit]
+Description=Zmciv Invoice OCR (PaddleOCR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zmciv-ocr
+Environment=OCR_MODEL_DIR=/opt/zmciv-ocr/models
+Environment=OCR_MKLDNN=1            # MKLDNN 是性能开关：关=双票3.4s，开=0.76s
+Environment=OCR_THREADS=4           # 单请求推理线程（4 worker × 4 线程吃满 32 vCPU）
+Environment=OCR_DET_SIDE=960
+Environment=OCR_REC_BATCH=6
+Environment=OCR_MAX_SIDE=4000       # 大图统一限边长（OOM 防护）
+Environment=OCR_EXTRA_PASS=0
+Environment=OMP_NUM_THREADS=4
+Environment=PYTHONUNBUFFERED=1
+Environment=LOG_LEVEL=INFO
+ExecStart=/opt/zmciv-ocr/py312/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 30096 --workers 4 --limit-max-requests 200
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target</pre><div class="codenote">⚠️ --limit-max-requests 200 是计划内 worker 回收：日志出现 Child process died + Started server process 属正常轮换，不是崩溃。</div>
+<h3>2.1 关键环境变量语义（extract.py 读取）</h3>
+<table class="t "><thead><tr><th>变量</th><th>作用</th><th>默认</th></tr></thead><tbody><tr><td>OCR_MKLDNN</td><td>Paddle MKLDNN 加速，<b>性能核心开关</b></td><td>关</td></tr><tr><td>OCR_THREADS / OMP_NUM_THREADS</td><td>单请求推理线程数；实测 12worker×2线程 吞吐减半，4×4 最优</td><td>4</td></tr><tr><td>OCR_MAX_SIDE</td><td>图片统一限边长，防大像素手机照撑爆内存</td><td>3000</td></tr><tr><td>OCR_DET_SIDE / OCR_REC_BATCH</td><td>检测边长 / 识别批大小</td><td>960 / 6</td></tr><tr><td>OCR_DET_MODEL_DIR / OCR_REC_MODEL_DIR</td><td>模型覆盖（A/B 用，server 模型实测更差已回滚 mobile）</td><td>mobile</td></tr><tr><td>OCR_OUR_COMPANY</td><td>自家单位名（判购买方/销售方方向，默认“万事达”）</td><td>万事达</td></tr><tr><td>OCR_USE_CLS / OCR_DET_THRESH / OCR_UNCLIP_RATIO</td><td>检测参数 A/B（实测五组无收益，保持默认）</td><td>—</td></tr></tbody></table>
+<h3>2.2 内存治理</h3><ul><li>Paddle 每 worker 的内存池随不同图尺寸持续增长 → <b>worker 越少 + 回收越勤越稳</b>，定稿 4 worker × 200 请求。</li><li>26 页扫描件全流程峰值曾 29.5G 被 OOM kill（日志只有 <code>Child process died</code> 无 traceback）→ 已加 4G swapfile + 重扫描闸 <code>_heavy_scan_slot()</code>。</li><li>判断内存问题的口径：只有 dmesg 出现 <code>Out of memory: Killed process</code> 才是真 OOM。</li></ul>
+<h2 id="s3">三、对外接口（main.py）</h2>
+<table class="t "><thead><tr><th>端点</th><th>方法</th><th>调用方</th><th>说明</th></tr></thead><tbody><tr><td><code>/v1/item/get_multiple_items_info</code></td><td>POST</td><td>识别弹窗图片流 discernFile→getOcrMap</td><td><b>主接口</b>，body=<code>{"image_data": base64}</code>，返回 Glority 兼容 identify_results 数组（多张）</td></tr><tr><td><code>/v1/item/get_item_info</code></td><td>POST</td><td>旧单票链路</td><td>同上，取首张</td></tr><tr><td><code>/api/psb/pdf</code></td><td>POST</td><td>PDF 页签 analysisPDF→analysisPDFPSB</td><td>PSB 兼容封套，<b>当前只回第 1 张（遗留）</b></td></tr><tr><td><code>/debug/ocr</code></td><td>POST</td><td>调试</td><td>额外返回 <code>_text</code>（OCR 原文/文本层），排查识别问题必备</td></tr><tr><td><code>/healthz</code></td><td>GET</td><td>探活</td><td>—</td></tr></tbody></table>
+<h3>3.1 主接口与参数归一</h3>
+<div class="codehead">请求 / 响应形态</div><pre class="code">POST /v1/item/get_multiple_items_info
+{ &quot;image_data&quot;: &quot;&lt;PDF/图片/数电票XML/OFD 的 base64&gt;&quot; }
+
+→ 200 { &quot;result&quot;: 1, &quot;response&quot;: { &quot;data&quot;: { &quot;identify_results&quot;: [ {...}, {...} ] } } }
+      每个元素：{ &quot;type&quot;: &quot;10108&quot;, &quot;InvoiceNumber&quot;: &quot;...&quot;, &quot;details&quot;: { 按 APIFieldMapping 键输出 } }</pre>
+<div class="codehead">main.py · 识别主接口（节选）</div><pre class="code">@app.post(&quot;/v1/item/get_multiple_items_info&quot;)
+async def get_multiple_items_info(request: Request):
+    started = time.time()
+    payload = await _read_request_payload(request)
+    image_bytes = await _extract_image_from_payload(payload)   # 兼容 image_data / image_url / image_file
+    quick = payload.get(&quot;quick&quot;) is True
+    body = _normalize_glority_body(recognize(image_bytes, quick=quick))
+    return _public_result(body)</pre>
+<p>无论图片还是 PDF，插件统一把文件字节 base64 放进 <code>image_data</code>（生产 jar 已补丁：<code>CloudAPITools.requestOCRData</code> 从嵌套 data 取出放回顶层，修私服空 body）。数电票 XML、OFD 也走同一入口——见第四章分支。</p>
+<h3>3.2 PSB 兼容层（PDF 页签）与遗留</h3>
+<div class="codehead">main.py:517 · <b>_psb_envelope()</b></div><pre class="code">def _psb_envelope(item: dict) -&gt; dict:
+    &quot;&quot;&quot;把 OCR 结果包装成 PSB /pdf 的响应结构（analysisPDF 消费）。&quot;&quot;&quot;
+    type_code = str(item.get(&quot;type&quot;) or &quot;&quot;)
+    category_code = str(item.get(&quot;InvoiceCategoryCode&quot;) or &quot;10&quot;)
+    data = dict(item)
+    data[&quot;InvoiceFileIdentity&quot;] = 1
+    data[&quot;InvoiceCategoryCode&quot;] = category_code
+    data[&quot;InvoiceCategoryName&quot;] = _CATEGORY_NAMES.get(type_code, &quot;电子发票&quot;)
+    products = []
+    if item.get(&quot;BuyContent&quot;) or item.get(&quot;TotalPrice&quot;):
+        products.append({
+            &quot;Name&quot;: item.get(&quot;BuyContent&quot;, &quot;&quot;),
+            &quot;Amount&quot;: item.get(&quot;TotalPrice&quot;, &quot;&quot;),
+            &quot;TaxRate&quot;: item.get(&quot;Taxrate&quot;, &quot;&quot;),
+            &quot;TaxPrice&quot;: item.get(&quot;TotalTaxPrice&quot;, &quot;&quot;),
+            &quot;SpecModel&quot;: &quot;&quot;,
+            &quot;MeasureUnit&quot;: &quot;&quot;,
+            &quot;Qty&quot;: &quot;1&quot;,
+            &quot;Price&quot;: item.get(&quot;TotalPrice&quot;, &quot;&quot;),
+        })
+    data[&quot;InvoiceProducts&quot;] = products
+    data[&quot;InvoiceValidate&quot;] = &quot;1&quot;
+    # 本地 OCR 不做票税宝验真：ValidateCode 留空，由插件按 mc_tosystem 策略处理
+    data[&quot;ValidateCode&quot;] = &quot;&quot;
+    data[&quot;ValidateMessage&quot;] = &quot;本地 OCR 识别，未连接票税宝验真&quot;
+    return {&quot;status&quot;: &quot;0&quot;, &quot;message&quot;: &quot;success&quot;,
+            &quot;data&quot;: {&quot;ResCode&quot;: &quot;1000&quot;, &quot;Msg&quot;: &quot;success&quot;, &quot;Data&quot;: data}}
+
+
+@app.post(&quot;/api/psb/pdf&quot;)</pre>
+<div class="codehead">main.py:547 · <b>psb_pdf()</b></div><pre class="code">def psb_pdf(req: PsbPdfRequest):
+    &quot;&quot;&quot;替代云端 PSB /pdf：本地 OCR + PSB 兼容响应。&quot;&quot;&quot;
+    if not req.base64File:
+        raise HTTPException(status_code=400, detail=&quot;base64File is required&quot;)
+    try:
+        image_bytes = decode_image_data(req.base64File)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=&quot;invalid base64File: %s&quot; % e)
+    try:
+        body = recognize(image_bytes)
+    except Exception as e:
+        log.exception(&quot;psb pdf ocr failed&quot;)
+        raise HTTPException(status_code=500, detail=&quot;ocr failed: %s&quot; % e)
+    items = body.get(&quot;response&quot;, {}).get(&quot;data&quot;, {}).get(&quot;identify_results&quot;, [])
+    if not items:
+        return {&quot;status&quot;: &quot;1&quot;, &quot;message&quot;: &quot;文件未识别出数据，请检查！&quot;}
+    return _psb_envelope(items[0])
+
+
+@app.post(&quot;/debug/ocr&quot;)
+async def debug_ocr(req: OcrRequest):
+    # 必须走事件循环（与主路径一致）串行调用 Paddle 引擎——引擎非线程安全
+    image_bytes = _extract_image(req)
+    body = recognize(image_bytes)
+    return _public_result(body, include_text=True)</pre>
+<div class="warn">遗留：<code>psb_pdf</code> 只取 <code>items[0]</code>，多张合集 PDF 走 PDF 页签只会出第 1 张。主接口无此问题（实测 普票.pdf 19/19 全对）。修复需先考证插件 analysisPDFPSB 能否消费多张（PSB Data 为单对象）。</div>
+<h2 id="s4">四、识别管线 recognize()——载体分流</h2>
+<p>recognize() 是总入口（extract.py:3102），按字节头分流到五条路径，<b>任何一条失败都只损失该载体，不影响其它</b>：</p>
+<div class="flow">bytes → ①数电票XML（&lt; 开头）→ ②OFD（PK 头 + OFD.xml）→ ③PDF 文本层（pdftotext/pymupdf）&nbsp;&nbsp;&nbsp;→ ③a 多页合集逐页解析 → ③b 页内拼版切块&nbsp;&nbsp;&nbsp;→ ③c 解析失败落图片路径（_prepare_image 渲染首页）&nbsp;→ ④图片 OCR（Paddle）→ ⑤兜底链（透视→CLAHE→旋转）→ ⑥非票据拒识</div>
+<h3>4.1 载体守卫：_is_pdf / _fix_radicals（2026-11-26 新增）</h3>
+<div class="codehead">extract.py:186 · <b>_is_pdf()</b></div><pre class="code">def _is_pdf(data: bytes) -&gt; bool:
+    &quot;&quot;&quot;PDF 头守卫：部分生成器在 %PDF 前有空白/二进制填充（规范允许头部前 ≤1024 字节垃圾），
+    严格 startswith 会把这些 PDF 全部错送图片路径并 500（2026-11-26 field0119 语料实测 6 例）。&quot;&quot;&quot;
+    return data[:1024].find(b&quot;%PDF-&quot;) != -1</pre>
+<div class="codehead">extract.py:172 · <b>_fix_radicals()</b></div><pre class="code">def _fix_radicals(s: str) -&gt; str:
+    &quot;&quot;&quot;康熙部首区(U+2E80–U+2FDF)按 NFKC 折算成常规汉字（2026-11-26 field0119 语料 30+ 例）。
+
+    部分票样 PDF 的 ToUnicode 把 月/日/山/食 等映射成部首字符（⽉⽇⼭⻝），
+    导致 开票日期/年月日 及购销方名称匹配失败；只折算部首区，不影响全角等其他形态。
+    &quot;&quot;&quot;
+    if not any(0x2E80 &lt;= ord(ch) &lt;= 0x2FDF for ch in s):
+        return s
+    return &quot;&quot;.join(
+        unicodedata.normalize(&quot;NFKC&quot;, ch) if 0x2E80 &lt;= ord(ch) &lt;= 0x2FDF else ch
+        for ch in s
+    )</pre>
+<p>这两个小函数是全量审计揪出的两类真 bug 的修复（详见第七章）。所有 PDF 分支判断统一走 <code>_is_pdf()</code>（9 处），所有 PDF 文本出口统一过 <code>_fix_radicals()</code>（4 处）。</p>
+<h3>4.2 数电票 XML 直读</h3>
+<p>开票平台导出的 XML 是结构化数据，直接解析即可拿到 100% 准确字段——此前被当图片送 OCR 直接 500。</p>
+<div class="codehead">extract.py:2706 · <b>_extract_xml_einvoice()</b></div><pre class="code">def _extract_xml_einvoice(data: bytes) -&gt; Optional[dict]:
+    &quot;&quot;&quot;数电票 XML（&lt;EInvoice&gt;）结构化直读（2026-11-26）。
+
+    数电票 XML 由开票平台导出，字段全部结构化（EIid/购销方/金额/明细/日期），
+    直接解析即可拿到 100% 准确字段；此前 XML 被当图片送 OCR 导致 500（「调用接口失败」）。
+    &quot;&quot;&quot;
+    head = data[:64].lstrip()
+    if not head.startswith(b&quot;&lt;&quot;):
+        return None
+    try:
+        import xml.etree.ElementTree as ET
+
+        root = ET.fromstring(data)
+    except Exception:
+        return None
+    if root is None or root.tag != &quot;EInvoice&quot;:
+        return None
+
+    def txt(path):
+        el = root.find(path)
+        return (el.text or &quot;&quot;).strip() if el is not None and el.text else &quot;&quot;
+
+    header = root.find(&quot;Header&quot;)
+
+    def htxt(tag):
+        if header is None:
+            return &quot;&quot;
+        el = header.find(&quot;.//&quot; + tag)
+        return (el.text or &quot;&quot;).strip() if el is not None and el.text else &quot;&quot;
+
+    number = txt(&quot;TaxSupervisionInfo/InvoiceNumber&quot;) or htxt(&quot;EIid&quot;)
+    if not number:
+        return None
+    # 票种：GeneralOrSpecialVAT 01/专用 → 10107 全电专票，其余 → 10108 全电普票
+    gst = htxt(&quot;GeneralOrSpecialVAT/LabelName&quot;) or htxt(&quot;GeneralOrSpecialVAT/LabelCode&quot;)
+    type_code = &quot;10107&quot; if (&quot;专用&quot; in gst or gst == &quot;01&quot;) else &quot;10108&quot;
+
+    seller = root.find(&quot;EInvoiceData/SellerInformation&quot;)
+    buyer = root.find(&quot;EInvoiceData/BuyerInformation&quot;)
+
+    def node_text(node, tag):
+        if node is None:
+            return &quot;&quot;
+        el = node.find(tag)
+        return (el.text or &quot;&quot;).strip() if el is not None and el.text else &quot;&quot;
+
+    def addr_tel(node, addr_tag, tel_tag):
+        return &quot; &quot;.join(x for x in [node_text(node, addr_tag), node_text(node, tel_tag)] if x)
+
+    def bank_acc(node, bank_tag, acc_tag):
+        return &quot; &quot;.join(x for x in [node_text(node, bank_tag), node_text(node, acc_tag)] if x)
+
+    items = []
+    for el in root.findall(&quot;EInvoiceData/IssuItemInformation&quot;):
+        def itxt(tag, _el=el):
+            e = _el.find(tag)
+            return (e.text or &quot;&quot;).strip() if e is not None and e.text else &quot;&quot;
+
+        name = itxt(&quot;ItemName&quot;)
+        if not name:
+            continue
+        items.append({
+            &quot;name&quot;: name,
+            &quot;specification&quot;: itxt(&quot;SpecMod&quot;),
+            &quot;unit&quot;: itxt(&quot;MeaUnits&quot;),
+            &quot;quantity&quot;: itxt(&quot;Quantity&quot;),
+            &quot;price&quot;: itxt(&quot;UnPrice&quot;),
+            &quot;total&quot;: itxt(&quot;Amount&quot;),
+            &quot;tax_rate&quot;: itxt(&quot;TaxRate&quot;),
+            &quot;tax&quot;: itxt(&quot;ComTaxAm&quot;),
+        })
+
+    total = txt(&quot;EInvoiceData/BasicInformation/TotalTax-includedAmount&quot;)
+    pretax = txt(&quot;EInvoiceData/BasicInformation/TotalAmWithoutTax&quot;)
+    tax = txt(&quot;EInvoiceData/BasicInformation/TotalTaxAm&quot;)
+    date = txt(&quot;TaxSupervisionInfo/IssueTime&quot;)
+    remark = txt(&quot;EInvoiceData/AdditionalInformation/Remark&quot;)
+    buyer_name = node_text(buyer, &quot;BuyerName&quot;)
+    seller_name = node_text(seller, &quot;SellerName&quot;)
+    tax_rate = items[0][&quot;tax_rate&quot;] if len(items) == 1 else &quot;&quot;
+
+    # 供审计/证据比对用的伪文本
+    audit_text = &quot;\n&quot;.join(x for x in [
+        &quot;发票号码：&quot; + number,
+        &quot;开票日期：&quot; + date if date else &quot;&quot;,
+        &quot;购买方名称：&quot; + buyer_name if buyer_name else &quot;&quot;,
+        &quot;销售方名称：&quot; + seller_name if seller_name else &quot;&quot;,
+        &quot;价税合计：&quot; + total if total else &quot;&quot;,
+        remark,
+    ] if x)
+
+    return {
+        &quot;type&quot;: type_code,
+        &quot;InvoiceCode&quot;: &quot;&quot;,
+        &quot;InvoiceNumber&quot;: number,
+        &quot;InvoiceDate&quot;: date,
+        &quot;InvoiceCheckCode&quot;: &quot;&quot;,
+        &quot;BuyerCompany&quot;: buyer_name,
+        &quot;BuyerTaxCode&quot;: node_text(buyer, &quot;BuyerIdNum&quot;),
+        &quot;InvoiceCompany&quot;: seller_name,
+        &quot;TaxpayerCode&quot;: node_text(seller, &quot;SellerIdNum&quot;),
+        &quot;TotalPrice&quot;: pretax,
+        &quot;TotalTaxPrice&quot;: tax,
+        &quot;Amount&quot;: total,
+        &quot;Taxrate&quot;: tax_rate,
+        &quot;BuyContent&quot;: &quot;、&quot;.join(it[&quot;name&quot;] for it in items),
+        &quot;InvoicesDetail&quot;: items,
+        &quot;BuyerAddrTel&quot;: addr_tel(buyer, &quot;BuyerAddr&quot;, &quot;BuyerTelNum&quot;),
+        &quot;BuyerBankAccount&quot;: bank_acc(buyer, &quot;BuyerBankName&quot;, &quot;BuyerBankAccNum&quot;),
+        &quot;SellerAddrTel&quot;: addr_tel(seller, &quot;SellerAddr&quot;, &quot;SellerTelNum&quot;),
+        &quot;SellerBankAccount&quot;: bank_acc(seller, &quot;SellerBankName&quot;, &quot;SellerBankAccNum&quot;),
+        &quot;Issuer&quot;: txt(&quot;EInvoiceData/BasicInformation/Drawer&quot;),
+        &quot;Receiptor&quot;: &quot;&quot;,
+        &quot;Reviewer&quot;: &quot;&quot;,
+        &quot;MachineCode&quot;: &quot;&quot;,
+        &quot;InvoiceComment&quot;: remark,
+        &quot;InvoiceCategoryCode&quot;: &quot;10&quot;,
+        &quot;_audit_text&quot;: audit_text,
+    }</pre>
+<h3>4.3 OFD 直读</h3>
+<p>OFD 是 zip 容器（含 OFD.xml），解压按文档顺序收集 TextCode 文本块，值窗按「连续 ≥5 个标签块」定界后词法分派；金额用票面大写锚定、税额用 金额×税率±0.06 匹配。</p>
+<div class="codehead">extract.py:2827 · <b>_ofd_text_blocks()</b></div><pre class="code">def _ofd_text_blocks(data: bytes) -&gt; Optional[list]:
+    &quot;&quot;&quot;解压 OFD（zip 容器），按文档顺序收集全部 TextCode 文本块。非 OFD 返回 None。&quot;&quot;&quot;
+    if not data.startswith(b&quot;PK\x03\x04&quot;):
+        return None
+    try:
+        import io as _io
+        import zipfile as _zipfile
+        import xml.etree.ElementTree as ET
+
+        zf = _zipfile.ZipFile(_io.BytesIO(data))
+        names = zf.namelist()
+        if &quot;OFD.xml&quot; not in names:
+            return None
+        pages = sorted(n for n in names if n.endswith(&quot;Content.xml&quot;))
+        blocks = []
+        for n in pages:
+            try:
+                xml_text = zf.read(n).decode(&quot;utf-8&quot;, &quot;replace&quot;)
+            except Exception:
+                continue
+            for m in re.finditer(r&quot;&lt;(?:\w+:)?TextCode[^&gt;]*&gt;(.*?)&lt;/(?:\w+:)?TextCode&gt;&quot;, xml_text, re.S):
+                t = m.group(1).strip()
+                m2 = re.fullmatch(r&quot;&lt;!\[CDATA\[(.*?)\]\]&gt;&quot;, t, re.S)
+                if m2:
+                    t = m2.group(1).strip()
+                if t:
+                    blocks.append(t)
+        return blocks
+    except Exception:
+        return None</pre>
+<div class="codehead">extract.py:2875 · <b>_extract_ofd_invoice()</b></div><pre class="code">def _extract_ofd_invoice(data: bytes) -&gt; Optional[dict]:
+    &quot;&quot;&quot;税控/数电 OFD 直读（2026-11-26）：解压取文本 → 先试现有文本层规则 → 再用值组模式解析。
+
+    此前 OFD 被当图片送 OCR 直接 500；本分支只对含 OFD.xml 的 zip 生效，失败返回 None
+    （行为与今天一致，不会更糟）。
+    &quot;&quot;&quot;
+    blocks = _ofd_text_blocks(data)
+    if not blocks:
+        return None
+    joined = &quot;\n&quot;.join(blocks)
+    # 非增值税 OFD（行程单/铁路/出租车等）没有渲染器、字段模板完全不同 → 不硬造字段，保持与今天一致
+    base_type = detect_type(joined) or &quot;&quot;
+    if base_type and base_type not in (&quot;10100&quot;, &quot;10101&quot;, &quot;10102&quot;, &quot;10103&quot;, &quot;10107&quot;, &quot;10108&quot;,
+                                       &quot;10400&quot;, &quot;10200&quot;, &quot;10203&quot;):
+        return None
+    # 票种：存在独立 20 位号码块 = 数电票（标题常被拆成多块，detect_type 的连续子串判据会失效）
+    if any(re.fullmatch(r&quot;\d{20}&quot;, t) for t in blocks):
+        type_code = &quot;10107&quot; if &quot;专用发票&quot; in joined else &quot;10108&quot;
+    else:
+        type_code = base_type or (&quot;10108&quot; if &quot;电子发票&quot; in joined or &quot;全电&quot; in joined else &quot;&quot;)
+
+    # 值窗：找到第一个「连续 ≥5 个标签块」的位置——
+    # 标签组几乎从 0 开始（≤3）= 标签在前版式，值组在整段标签组之后；否则值组在标签组之前
+    values = []
+    run = 0
+    for i, t in enumerate(blocks):
+        run = run + 1 if _is_ofd_label(t) else 0
+        if run &gt;= 5:
+            group_start = i - run + 1  # 标签组起点
+            j = i + 1
+            while j &lt; len(blocks) and _is_ofd_label(blocks[j]):
+                j += 1  # 标签组可能比首个 5 连更长，延伸到整组结束
+            values = blocks[:group_start] if group_start &gt; 3 else blocks[j:]
+            break
+    if not values:
+        values = blocks
+
+    def first(pat, seq):
+        for t in seq:
+            m = re.fullmatch(pat, t.strip())
+            if m:
+                return m.group(0) if m.groups() == tuple() else m.group(1)
+        return &quot;&quot;
+
+    if values:
+        # 号码：优先 20 位数电票号（税号/代码可能更长，不能只限 8-20 位）；老式票回退 8 位（排除 20260921 日期形）
+        number = first(r&quot;\d{20}&quot;, values) or first(r&quot;(?!20\d{6})\d{8}&quot;, values) or &quot;&quot;
+        if not number:
+            return None
+        date = first(r&quot;\d{4}年\d{1,2}月\d{1,2}日&quot;, values)
+        date = re.sub(r&quot;年|月&quot;, &quot;-&quot;, date).replace(&quot;日&quot;, &quot;&quot;) if date else &quot;&quot;
+        # 购销方/税号：值前版式在号码之前、标签前版式在号码之后，两段都扫；组织名按后缀词识别
+        taxcodes = [t for t in values if re.fullmatch(r&quot;[0-9A-Z]{15,20}&quot;, t) and t != number
+                    and not re.fullmatch(r&quot;20\d{6}&quot;, t)]
+        _org_suffix = re.compile(r&quot;(?:公司|有限|厂|店|馆|中心|集团|市场|工作室|合伙|经营部|服务部|经销部)$&quot;)
+        companies = [t for t in values if len(t) &gt;= 6 and _org_suffix.search(t)
+                     and &quot;：&quot; not in t and &quot;:&quot; not in t
+                     and not t.startswith(&quot;*&quot;)
+                     and not re.fullmatch(r&quot;[0-9A-Z]{15,20}&quot;, t)
+                     and not re.search(r&quot;入口|出口|收费站|通行日期|地址|银行&quot;, t)
+                     and not re.fullmatch(r&quot;[壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整零]+&quot;, t)]
+        buyer = seller = buyer_tax = seller_tax = &quot;&quot;
+        ours = (os.getenv(&quot;OCR_OUR_COMPANY&quot;) or &quot;万事达&quot;).strip()
+        if len(companies) &gt;= 2:
+            if ours and any(ours in c for c in companies):
+                buyer = next(c for c in companies if ours in c)
+                seller = next(c for c in companies if c != buyer)
+            else:
+                buyer, seller = companies[0], companies[1]
+        elif len(companies) == 1:
+            buyer = companies[0]
+        if len(taxcodes) &gt;= 2:
+            buyer_tax, seller_tax = taxcodes[0], taxcodes[1]
+
+        # 明细：从第一个 *xx* 名称块起（遇到标签块即截断），按「小数=金额、%为税率、单位词表=单位、其余短中文=规格」分派
+        items = []
+        item_names = [t for t in values if t.startswith(&quot;*&quot;)]
+        if item_names:
+            start = values.index(item_names[0])
+            row = {&quot;name&quot;: item_names[0], &quot;specification&quot;: &quot;&quot;, &quot;unit&quot;: &quot;&quot;, &quot;quantity&quot;: &quot;1&quot;,
+                   &quot;price&quot;: &quot;&quot;, &quot;total&quot;: &quot;&quot;, &quot;tax_rate&quot;: &quot;&quot;, &quot;tax&quot;: &quot;&quot;}
+            seg = values[start + 1: start + 16]
+            _cut = next((i for i, t in enumerate(seg) if _is_ofd_label(t)), len(seg))
+            seg = seg[:_cut]
+            rates = [t for t in seg if re.fullmatch(r&quot;(?:\d{1,3}(?:\.\d+)?)%|不征税|免税|零税率|\*&quot;, t)]
+            rate_pos = -1
+            if rates:
+                row[&quot;tax_rate&quot;] = rates[0]
+                rate_pos = seg.index(rates[0])
+            decs = [t for t in seg if re.fullmatch(r&quot;\d{1,10}\.\d{1,6}&quot;, t)]
+            if decs:
+                # 金额=最大小数（单价≤金额）；单价=首个小数（通行费票无单价列时两者相同）
+                try:
+                    total_v = max(float(d.replace(&quot;,&quot;, &quot;&quot;)) for d in decs)
+                except ValueError:
+                    total_v = 0.0
+                row[&quot;total&quot;] = (&quot;%0.2f&quot; % total_v) if total_v else decs[-1]
+                row[&quot;price&quot;] = decs[0] if decs[0] != row[&quot;total&quot;] else (decs[1] if len(decs) &gt; 1 and decs[1] != row[&quot;total&quot;] else row[&quot;total&quot;])
+                # 税额 = 与 金额×税率 最接近的小数（±0.06），否则取税率后的第一个小数
+                row[&quot;tax&quot;] = &quot;&quot;
+                if row[&quot;tax_rate&quot;].endswith(&quot;%&quot;):
+                    try:
+                        expect = total_v * float(row[&quot;tax_rate&quot;][:-1]) / 100.0
+                        cand = [d for d in decs if abs(float(d.replace(&quot;,&quot;, &quot;&quot;)) - expect) &lt;= 0.06]
+                        if cand:
+                            row[&quot;tax&quot;] = cand[0]
+                    except ValueError:
+                        pass
+                if not row[&quot;tax&quot;] and rate_pos &gt;= 0:
+                    after_rate = [t for t in seg[rate_pos + 1:] if re.fullmatch(r&quot;\d{1,10}\.\d{1,6}&quot;, t)]
+                    row[&quot;tax&quot;] = after_rate[0] if after_rate else &quot;&quot;
+            else:
+                ints = [t for t in seg if re.fullmatch(r&quot;\d{1,6}&quot;, t) and not re.fullmatch(r&quot;20\d{6}&quot;, t)]
+                if ints:
+                    row[&quot;total&quot;] = row[&quot;price&quot;] = ints[0]
+            # 数量：第一个小数前的纯整数（排除 8 位通行日期）
+            for t in seg:
+                if re.fullmatch(r&quot;\d{1,10}\.\d{1,6}&quot;, t):
+                    break
+                if re.fullmatch(r&quot;\d{1,6}&quot;, t) and not re.fullmatch(r&quot;20\d{6}&quot;, t):
+                    row[&quot;quantity&quot;] = t
+                    break
+            unit_parts, spec_parts = [], []
+            for t in seg:
+                if (re.fullmatch(r&quot;\d+(\.\d+)?&quot;, t) or t.startswith(&quot;*&quot;)
+                        or re.fullmatch(r&quot;(?:\d{1,3}(?:\.\d+)?)%|不征税|免税|零税率&quot;, t)
+                        or re.fullmatch(r&quot;20\d{6}&quot;, t)):
+                    continue
+                if t in _UNIT_TOKENS:
+                    unit_parts.append(t)
+                elif re.search(r&quot;[\u4e00-\u9fa5A-Z]&quot;, t):
+                    spec_parts.append(t)
+            if spec_parts:
+                row[&quot;specification&quot;] = &quot; &quot;.join(spec_parts[:2])
+            if unit_parts:
+                row[&quot;unit&quot;] = unit_parts[0]
+            items.append(row)
+
+        # 票面金额：¥（可能与数值分块）+ 大写金额锚定——¥ 里与大写相等的=价税合计，其余大的=不含税、小的=税额
+        amounts = []
+        for i, t in enumerate(values):
+            if t in (&quot;¥&quot;, &quot;￥&quot;) and i + 1 &lt; len(values) and re.fullmatch(r&quot;\d{1,10}(?:\.\d{1,2})?&quot;, values[i + 1]):
+                try:
+                    amounts.append(float(values[i + 1].replace(&quot;,&quot;, &quot;&quot;)))
+                except ValueError:
+                    pass
+            elif t.startswith((&quot;¥&quot;, &quot;￥&quot;)) and len(t) &gt; 1:
+                try:
+                    amounts.append(float(t[1:].replace(&quot;,&quot;, &quot;&quot;)))
+                except ValueError:
+                    pass
+        total = pretax = tax_amt = &quot;&quot;
+        daxie = next((t for t in values if re.fullmatch(r&quot;[壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整零]{3,}&quot;, t)), &quot;&quot;)
+        if daxie:
+            try:
+                total = _cn_amount(daxie)
+            except Exception:
+                total = &quot;&quot;
+        try:
+            others = sorted((a for a in amounts if not total or abs(a - float(total)) &gt; 0.005), reverse=True)
+        except ValueError:
+            others = []
+        if not total and amounts:
+            total = &quot;%0.2f&quot; % max(amounts)
+        if not pretax and others:
+            pretax = &quot;%0.2f&quot; % others[0]
+            if not tax_amt and len(others) &gt; 1:
+                tax_amt = &quot;%0.2f&quot; % others[-1]
+        if items and items[0][&quot;total&quot;] and not total:
+            try:
+                tax_amt = items[0][&quot;tax&quot;] or tax_amt
+                pretax = items[0][&quot;total&quot;] or pretax
+                total = (&quot;%0.2f&quot; % (float(pretax) + float(tax_amt or 0))) if tax_amt else pretax
+            except (ValueError, TypeError):
+                total = &quot;&quot;
+
+        remark = &quot;&quot;
+        for t in values:
+            if &quot;汇总开具&quot; in t or &quot;运单&quot; in t:
+                remark = t
+                break
+        issuer = &quot;&quot;
+        for t in blocks:
+            if t.startswith(&quot;开票人&quot;) and &quot;：&quot; in t:
+                issuer = t.split(&quot;：&quot;, 1)[-1].strip()
+
+        if not number:
+            return None
+        audit_text = &quot;\n&quot;.join(x for x in [
+            &quot;发票号码：&quot; + number,
+            &quot;开票日期：&quot; + date if date else &quot;&quot;,
+            &quot;购买方名称：&quot; + buyer if buyer else &quot;&quot;,
+            &quot;销售方名称：&quot; + seller if seller else &quot;&quot;,
+            &quot;价税合计：&quot; + total if total else &quot;&quot;,
+            remark,
+        ] if x)
+        return {
+            &quot;type&quot;: type_code or &quot;10108&quot;,
+            &quot;InvoiceCode&quot;: &quot;&quot;,
+            &quot;InvoiceNumber&quot;: number,
+            &quot;InvoiceDate&quot;: date,
+            &quot;InvoiceCheckCode&quot;: &quot;&quot;,
+            &quot;BuyerCompany&quot;: buyer,
+            &quot;BuyerTaxCode&quot;: buyer_tax,
+            &quot;InvoiceCompany&quot;: seller,
+            &quot;TaxpayerCode&quot;: seller_tax,
+            &quot;TotalPrice&quot;: pretax,
+            &quot;TotalTaxPrice&quot;: tax_amt,
+            &quot;Amount&quot;: total,
+            &quot;Taxrate&quot;: (items[0][&quot;tax_rate&quot;] if items and len(items) == 1 else &quot;&quot;),
+            &quot;BuyContent&quot;: &quot;、&quot;.join(it[&quot;name&quot;] for it in items),
+            &quot;InvoicesDetail&quot;: items,
+            &quot;BuyerAddrTel&quot;: &quot;&quot;,
+            &quot;BuyerBankAccount&quot;: &quot;&quot;,
+            &quot;SellerAddrTel&quot;: &quot;&quot;,
+            &quot;SellerBankAccount&quot;: &quot;&quot;,
+            &quot;Issuer&quot;: issuer,
+            &quot;Receiptor&quot;: &quot;&quot;,
+            &quot;Reviewer&quot;: &quot;&quot;,
+            &quot;MachineCode&quot;: &quot;&quot;,
+            &quot;InvoiceComment&quot;: remark,
+            &quot;InvoiceCategoryCode&quot;: &quot;10&quot;,
+            &quot;_audit_text&quot;: audit_text,
+        }
+    return None</pre>
+<h3>4.4 PDF 文本层：数字票不走 OCR</h3>
+<p>有文本层的 PDF 用 poppler/pymupdf 直读文本（0.1s，字段精度远高于 OCR），无文本层才落到图片路径：</p>
+<div class="codehead">extract.py:1040 · <b>_pdf_text_layer()</b></div><pre class="code">def _pdf_text_layer(image_bytes: bytes) -&gt; str:
+    &quot;&quot;&quot;数字 PDF 直接取文本层，比 OCR 准确得多。&quot;&quot;&quot;
+    if not _is_pdf(image_bytes):
+        return &quot;&quot;
+    try:
+        proc = subprocess.run(
+            [_tool_path(&quot;pdftotext&quot;), &quot;-layout&quot;, &quot;-enc&quot;, &quot;UTF-8&quot;, &quot;-&quot;, &quot;-&quot;],
+            input=image_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return _fix_radicals(proc.stdout.decode(&quot;utf-8&quot;, &quot;replace&quot;))
+        log.warning(&quot;pdftotext failed: %s&quot;, proc.stderr.decode(&quot;utf-8&quot;, &quot;replace&quot;)[:300])
+    except Exception as e:
+        log.warning(&quot;pdftotext unavailable: %s&quot;, e)
+    try:
+        import pymupdf
+        doc = pymupdf.open(stream=image_bytes, filetype=&quot;pdf&quot;)
+        text = &quot;\n&quot;.join(page.get_text(&quot;text&quot;, sort=True) for page in doc)
+        doc.close()
+        return _fix_radicals(text) if text.strip() else &quot;&quot;
+    except Exception as e:
+        log.warning(&quot;PyMuPDF text extraction failed: %s&quot;, e)
+    return &quot;&quot;</pre>
+<h3>4.5 多页合集与页内拼版</h3>
+<ul><li><code>_pdf_multi_invoice()</code>：逐页取文本、逐页跑 detect_type+提取，≥2 页产出不同号码才采信（跨票种合集、每页一张）。</li><li><code>_split_page_invoices()</code>：一页印两张（上下联）时按「电子发票」标题出现位置切块逐块解析。</li><li><code>_iter_scan_pdf_pages()</code>：无文本层扫描件逐页渲染 PNG（页数≤6 用 200dpi，≤12 用 170，更多 150，上限 20 页，空白页跳过），逐页 quick 识别按号码合并。</li><li><code>_split_page_tiles()</code>：页内 2×2 拼版按空白投影切块（<code>_split_by_gutters</code>），失败退回号码锚点中点。</li><li><code>_heavy_scan_slot()</code>：跨 worker 重扫描文件占位闸（最多 3 个并发，陈旧 900s 自清），防 OOM。</li></ul>
+<h3>4.6 图片 OCR 路径与兜底链</h3>
+<div class="codehead">recognize() 图片主路径（节选） · 从第 3228 行</div><pre class="code">    tmpdir, path = _prepare_image(image_bytes).split(&quot;|&quot;, 1)
+    try:
+        lines = ocr_lines(path, &quot;3&quot;)
+        text = &quot;\n&quot;.join(l.text for l in lines)
+        type_code = detect_type(text)
+        if os.getenv(&quot;OCR_EXTRA_PASS&quot;, &quot;0&quot;) == &quot;1&quot; and (
+                type_code in (&quot;10500&quot;, &quot;10505&quot;)
+                or (type_code == &quot;10506&quot; and (&quot;发票代码&quot; in text or &quot;客运&quot; in text))):
+            extra = ocr_lines(path, &quot;11&quot;)
+            seen = {l.text for l in lines}
+            lines = lines + [l for l in extra if l.text not in seen]
+            text = &quot;\n&quot;.join(l.text for l in lines)
+            type_code = detect_type(text)
+        log.info(&quot;ocr done in %.1fs, lines=%d, type=%s&quot;, time.time() - started, len(lines), type_code)
+        if not lines:
+            return {&quot;result&quot;: 1, &quot;response&quot;: {&quot;data&quot;: {&quot;identify_results&quot;: []}}, &quot;_text&quot;: text}
+        result_items = _dispatch_extract(text, lines, type_code, path, tmpdir)
+        # 单页多票（2x2 / 1x2 拼版扫描件）：整页只出 1 张但文本里有 ≥2 个不同发票号码时，
+        # 按空白投影切块后逐块识别；切块失败或不足 2 张则保持整页结果（2026-11-26 票据3张480）
+        if not quick and len(result_items) &lt;= 1:
+            _flat = re.sub(r&quot;\s+&quot;, &quot;&quot;, text)
+            _nums = set(re.findall(r&quot;发票号码[:：]?([0-9]{8,20})&quot;, _flat))
+            if len(_nums) &gt;= 2:
+                try:
+                    _tiles = _split_page_tiles(path, lines, tmpdir)
+                    if len(_tiles) &gt;= 2:
+                        _titems = []
+                        for tp, tag in _tiles:
+                            try:
+                                with open(tp, &quot;rb&quot;) as fh:
+                                    _tsub = recognize(fh.read(), hint, quick=True)
+                            except Exception:
+                                log.exception(&quot;tile %s ocr failed&quot;, tag)
+                                continue
+                            for _it in (_tsub.get(&quot;response&quot;, {}).get(&quot;data&quot;, {})
+                                        .get(&quot;identify_results&quot;, []) or []):
+                                if _it.get(&quot;InvoiceNumber&quot;) or _it.get(&quot;number&quot;):
+                                    _titems.append(_it)
+                        if len(_titems) &gt;= 2:
+                            log.info(&quot;single-page multi-ticket: %d tiles -&gt; %d invoices (was 1)&quot;,
+                                     len(_tiles), len(_titems))
+                            result_items = _titems
+                except Exception:
+                    log.exception(&quot;single-page tile split failed&quot;)</pre>
+<p>兜底链三个重试都挂在条件上，正常件绝不触发：</p>
+<table class="t "><thead><tr><th>兜底</th><th>触发条件</th><th>做法</th></tr></thead><tbody><tr><td>① 透视矫正</td><td>号码+金额全空（_field_score==0）</td><td>Canny+最大凸四边形矫正后重 OCR</td></tr><tr><td>② CLAHE 增强</td><td>同上（或出租车缺日期）</td><td>灰度+CLAHE+反锐化后重 OCR</td></tr><tr><td>③ 旋转重试</td><td>同上；扫描件拼版里 quick 模式也保留</td><td>90°/270°/180° 各跑一次取字段分最高</td></tr><tr><td>④ 出租车日期裁带</td><td>type=10500 且缺日期</td><td>按 Date 标签行坐标裁窄条+红通道放大重 OCR</td></tr></tbody></table>
+<p>识别完成后还有一道<b>非票据拒识</b>（2026-11-25）：兜底类型 10400 且文本无任何票据关键词 → 返回空，防止车辆仪表盘/随手拍被当发票并凭空生成金额。</p>
+<h2 id="s5">五、票种判定 detect_type（插件命名空间）</h2>
+<p>类型码<b>不是</b> Glority 语义，是插件 <code>LEXMISCIV_BILLKIND</code>/APIFieldMapping 的命名空间，键错=选错模板/字段全空。判定顺序即代码顺序（extract.py:372 起），前缀规则严格、兜底规则靠后：</p>
+<table class="t "><thead><tr><th>顺序</th><th>类型码</th><th>判据（要点）</th></tr></thead><tbody><tr><td>1</td><td>10105 二手车</td><td>标题「二手车销售统一发票」；或无“电子发票”字样+车架号/登记证书/过户（2026-11-26 收紧，防销售方名称污染）</td></tr><tr><td>2</td><td>10104 机动车</td><td>「机动车销售统一发票」</td></tr><tr><td>3</td><td>10506 飞机行程单</td><td>航空运输电子客票行程单</td></tr><tr><td>4</td><td>10503 火车</td><td>铁路电子客票/火车票；□□+12306+车次（12306 缺字体兜底）</td></tr><tr><td>5</td><td>20105 出行行程单</td><td>行程单+（行程人|行程时间|服务商|上车时间），置于出租车之前</td></tr><tr><td>6</td><td>10108/10107 数电票</td><td>电子发票（普通发票）/（增值税专用发票）；通行费分支内先看 20 位号码</td></tr><tr><td>7</td><td>10507 通行费</td><td>增值税电子普通发票(通行费)→10102；江苏车辆通行费→10400（去空白匹配）</td></tr><tr><td>8</td><td>10500 出租车</td><td>车号+里程+等候 / 上车+下车+里程 结构特征</td></tr><tr><td>9</td><td>10200 定额</td><td>定额发票（置于客运/通行费之前）</td></tr><tr><td>10</td><td>10102/10101/10100 增值税</td><td>增值税电子普通发票 / 普通发票 / 专用发票</td></tr><tr><td>11</td><td>10400 通用机打</td><td>兜底（配合非票据拒识）</td></tr></tbody></table>
+<div class="codehead">detect_type 开头（前两条规则原文） · 从第 372 行</div><pre class="code">def detect_type(text: str) -&gt; str:
+    &quot;&quot;&quot;返回插件 LEXMISCIV_BILLKIND 约定的 OCR type，不是 Glority 文档语义。&quot;&quot;&quot;
+    t = _norm(text)</pre>
+<h2 id="s6">六、字段提取与插件映射</h2>
+<h3>6.1 PDF 文本层提取 _extract_pdf_invoice（extract.py:1796）</h3>
+<div class="codehead">_extract_pdf_invoice 前段：入口/号码/日期（含 2026-11-26 三个兜底） · 从第 1796 行</div><pre class="code">def _extract_pdf_invoice(text: str) -&gt; Optional[dict]:
+    # 财政电子票据用「票据号码/票据代码」，与税务发票一并纳入文本层解析（2026-11-24）
+    # 入口检查用去空白文本：OCR/pdftotext 常把标签拆成“发 票 号 码”
+    flat_in = re.sub(r&quot;\s+&quot;, &quot;&quot;, text or &quot;&quot;)
+    if not flat_in or (&quot;发票号码&quot; not in flat_in and &quot;票据号码&quot; not in flat_in):
+        return None
+
+    lines = [line.rstrip() for line in text.splitlines()]
+
+    def first(pattern: str) -&gt; str:
+        match = re.search(pattern, text)
+        return match.group(1).strip() if match else &quot;&quot;
+
+    # 2026-11-24：部分票种（江苏通行费行程单等）标签与数字间只有空格、无冒号
+    number = first(r&quot;发票号码\s*[:：]?\s*([0-9]{8,20})&quot;) or first(r&quot;票据号码\s*[:：]?\s*([0-9]{8,20})&quot;)
+    if not number:
+        # 标签被排版拆字（“发 票 号 码：…”）时用去空白文本兜底
+        flat0 = re.sub(r&quot;\s+&quot;, &quot;&quot;, text)
+        m0 = re.search(r&quot;(?:发票号码|票据号码)[:：]?(?:20\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2})?([0-9]{8,20})&quot;, flat0)
+        number = m0.group(1) if m0 else &quot;&quot;
+    if not number:
+        return None
+
+    date = &quot;&quot;
+    match = re.search(r&quot;开票日期[:：]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日&quot;, text)
+    if match:
+        date = &quot;%s-%02d-%02d&quot; % (match.group(1), int(match.group(2)), int(match.group(3)))
+    else:
+        date = first(r&quot;开票日期[:：]\s*(\d{4}-\d{2}-\d{2})&quot;)
+    if not date:
+        # 标签被拆字（“开 票 日 期”）时用去空白文本兜底（2026-11-24）
+        flat_d = re.sub(r&quot;\s+&quot;, &quot;&quot;, text)
+        m = re.search(r&quot;(?:开票日期|开票时间|业务日期)[^0-9]{0,10}(\d{4})[年\-/.](\d{1,2})[月\-/.](\d{1,2})&quot;, flat_d)
+        if m:
+            date = &quot;%s-%02d-%02d&quot; % (m.group(1), int(m.group(2)), int(m.group(3)))
+    if not date:
+        # 京东系导出专票：开票日期: 发票号码: &lt;20位号码&gt;&lt;开票日期&gt; 全部粘连（2026-11-26 专票合并 46 例）
+        flat_d2 = re.sub(r&quot;\s+&quot;, &quot;&quot;, text)
+        m = re.search(r&quot;发票号码\s*[:：]?\s*\d{8,20}(\d{4})年(\d{1,2})月(\d{1,2})日&quot;, flat_d2)
+        if m:
+            date = &quot;%s-%02d-%02d&quot; % (m.group(1), int(m.group(2)), int(m.group(3)))</pre>
+<p>要点：入口检查用去空白文本（pdftotext 常拆字「发 票 号 码」）；日期三级兜底（原始→拆字→京东粘连）；金额支持 ¥ 前缀、千分位逗号、`43. 00` 空格、（小写）跨行；明细按表头列位+从右往左 token 分派，含「数量单价粘连拆分」「免税票 `*` 占位」「单价多位小数」等修复。</p>
+<h3>6.2 details 归一与大小写别名双写（main.py）</h3>
+<p>插件 APIFieldMapping 对 im/tt/xt/pt/vi/uv 用<b>大写键</b>，对 pri/si/bi/ri/ddi 用<b>小写键</b>——<code>_normalize_glority_body()</code> 输出时双写两套，缺一片页面格子恒空：</p>
+<div class="codehead">main.py · 主表键别名（小写→插件大写，含 2026-11-25 体检补的 4 条） · 从第 102 行</div><pre class="code">_DETAIL_ALIAS = {
+    &quot;code&quot;: &quot;InvoiceCode&quot;, &quot;number&quot;: &quot;InvoiceNumber&quot;, &quot;date&quot;: &quot;InvoiceDate&quot;,
+    &quot;total&quot;: &quot;Amount&quot;, &quot;pretax_amount&quot;: &quot;TotalPrice&quot;, &quot;tax&quot;: &quot;TotalTaxPrice&quot;,
+    &quot;buyer&quot;: &quot;BuyerCompany&quot;, &quot;buyer_tax_id&quot;: &quot;BuyerTaxCode&quot;,
+    &quot;seller&quot;: &quot;InvoiceCompany&quot;, &quot;seller_tax_id&quot;: &quot;TaxpayerCode&quot;,
+    &quot;check_code&quot;: &quot;InvoiceCheckCode&quot;, &quot;item_names&quot;: &quot;BuyContent&quot;,
+    &quot;machine_code&quot;: &quot;MachineCode&quot;, &quot;remark&quot;: &quot;InvoiceComment&quot;,
+    &quot;tax_rate&quot;: &quot;Taxrate&quot;,
+    # 插件 APIFieldMapping 里这几列的名字与我们的键名完全不同，不加别名页面格子恒空（2026-11-25 体检发现）
+    &quot;buyer_addr_tel&quot;: &quot;BuyerContact&quot;,        # im_buyeraddress 购买方地址电话
+    &quot;seller_addr_tel&quot;: &quot;Contact&quot;,            # im_saleraddress 销售方地址电话
+    &quot;buyer_bank_account&quot;: &quot;BuyerBankAccount&quot;,  # im_buyerbankno 购买方银行及账号
+    &quot;seller_bank_account&quot;: &quot;BankAccount&quot;,    # im_salerbankno 销售方银行及账号
+}
+_ITEM_ALIAS = {
+    &quot;name&quot;: &quot;Name&quot;, &quot;specification&quot;: &quot;SpecModel&quot;, &quot;unit&quot;: &quot;MeasureUnit&quot;,
+    &quot;quantity&quot;: &quot;Qty&quot;, &quot;price&quot;: &quot;Price&quot;, &quot;total&quot;: &quot;Amount&quot;,
+    &quot;tax_rate&quot;: &quot;TaxRate&quot;, &quot;tax&quot;: &quot;TaxPrice&quot;,
+}</pre>
+<div class="codehead">main.py · 明细键别名 · 从第 116 行</div><pre class="code">_ITEM_ALIAS = {
+    &quot;name&quot;: &quot;Name&quot;, &quot;specification&quot;: &quot;SpecModel&quot;, &quot;unit&quot;: &quot;MeasureUnit&quot;,
+    &quot;quantity&quot;: &quot;Qty&quot;, &quot;price&quot;: &quot;Price&quot;, &quot;total&quot;: &quot;Amount&quot;,
+    &quot;tax_rate&quot;: &quot;TaxRate&quot;, &quot;tax&quot;: &quot;TaxPrice&quot;,
+}</pre>
+<div class="codehead">vat_details 构造（增值税系主表） · 从第 311 行</div><pre class="code">            vat_details = {
+                &quot;code&quot;: code,
+                &quot;number&quot;: number,
+                &quot;date&quot;: date,
+                &quot;pretax_amount&quot;: pretax,
+                &quot;total&quot;: total,
+                &quot;tax&quot;: tax,
+                &quot;check_code&quot;: check_code,
+                &quot;seller&quot;: seller,
+                &quot;seller_tax_id&quot;: seller_tax,
+                &quot;item_names&quot;: item_names,
+                &quot;buyer&quot;: buyer,
+                &quot;buyer_tax_id&quot;: buyer_tax,
+                # 插件主表 im_tax（税率）需要该键，缺了页面「税率」列恒空（2026-11-25）
+                &quot;tax_rate&quot;: _rate_to_decimal(value(&quot;Taxrate&quot;)) or _first_item_rate(invoice_items),
+                &quot;machine_code&quot;: machine_code,
+                &quot;receiptor&quot;: value(&quot;Receiptor&quot;),
+                &quot;reviewer&quot;: value(&quot;Reviewer&quot;),
+                &quot;issuer&quot;: value(&quot;Issuer&quot;),
+                &quot;remark&quot;: remark,
+                &quot;code_confirm&quot;: &quot;&quot;,
+                &quot;number_confirm&quot;: &quot;&quot;,
+                &quot;block_chain&quot;: &quot;&quot;,
+                &quot;buyer_addr_tel&quot;: value(&quot;BuyerAddrTel&quot;),
+                &quot;buyer_bank_account&quot;: value(&quot;BuyerBankAccount&quot;),
+                &quot;seller_addr_tel&quot;: value(&quot;SellerAddrTel&quot;),
+                &quot;seller_bank_account&quot;: value(&quot;SellerBankAccount&quot;),
+                &quot;company_seal&quot;: &quot;&quot;,
+                &quot;company_seal_dept&quot;: &quot;&quot;,
+                &quot;company_seal_num&quot;: &quot;&quot;,
+                &quot;items&quot;: invoice_items,
+            }</pre>
+<div class="codehead">main.py:66 · <b>_rate_to_decimal()</b></div><pre class="code">def _rate_to_decimal(val) -&gt; str:
+    &quot;&quot;&quot;VAT 税率统一输出小数形式（票面 3% → 0.03），与插件税率列显示一致（2026-11-25 用户指定）。&quot;&quot;&quot;
+    raw = str(val or &quot;&quot;).strip()
+    if not raw:
+        return &quot;&quot;
+    m = re.fullmatch(r&quot;(\d{1,3}(?:\.\d+)?)\s*%&quot;, raw)
+    if m:
+        try:
+            return (&quot;%g&quot; % (float(m.group(1)) / 100.0))
+        except ValueError:
+            return raw
+    return raw
+
+
+_CATEGORY_NAMES = {
+    &quot;10100&quot;: &quot;增值税专用发票&quot;,
+    &quot;10101&quot;: &quot;增值税普通发票&quot;,
+    &quot;10102&quot;: &quot;增值税电子普通发票&quot;,
+    &quot;10103&quot;: &quot;增值税普通发票（卷票）&quot;,
+    &quot;10104&quot;: &quot;机动车销售统一发票&quot;,
+    &quot;10105&quot;: &quot;二手车销售统一发票&quot;,
+    &quot;10107&quot;: &quot;电子发票（增值税专用发票）&quot;,
+    &quot;10108&quot;: &quot;电子发票（普通发票）&quot;,
+    &quot;10200&quot;: &quot;定额发票&quot;,
+    &quot;10203&quot;: &quot;定额发票&quot;,
+    &quot;10400&quot;: &quot;通用机打发票&quot;,
+    &quot;10500&quot;: &quot;出租车票&quot;,
+    &quot;10503&quot;: &quot;火车票&quot;,
+    &quot;10505&quot;: &quot;车船票&quot;,
+    &quot;10506&quot;: &quot;飞机行程单&quot;,
+    &quot;10507&quot;: &quot;过路费&quot;,
+    &quot;20105&quot;: &quot;出行行程单&quot;,
+}
+
+# APIFieldMapping 对不同票种分别使用大写（im/tt/xt/pt/vi/uv）与小写（pri/si/bi/ri/ddi）键名。
+# 输出 details 时同时给出两套键，避免因大小写不一致导致页面字段落空（2026-11-25）。
+_DETAIL_ALIAS = {
+    &quot;code&quot;: &quot;InvoiceCode&quot;, &quot;number&quot;: &quot;InvoiceNumber&quot;, &quot;date&quot;: &quot;InvoiceDate&quot;,
+    &quot;total&quot;: &quot;Amount&quot;, &quot;pretax_amount&quot;: &quot;TotalPrice&quot;, &quot;tax&quot;: &quot;TotalTaxPrice&quot;,
+    &quot;buyer&quot;: &quot;BuyerCompany&quot;, &quot;buyer_tax_id&quot;: &quot;BuyerTaxCode&quot;,
+    &quot;seller&quot;: &quot;InvoiceCompany&quot;, &quot;seller_tax_id&quot;: &quot;TaxpayerCode&quot;,
+    &quot;check_code&quot;: &quot;InvoiceCheckCode&quot;, &quot;item_names&quot;: &quot;BuyContent&quot;,
+    &quot;machine_code&quot;: &quot;MachineCode&quot;, &quot;remark&quot;: &quot;InvoiceComment&quot;,
+    &quot;tax_rate&quot;: &quot;Taxrate&quot;,
+    # 插件 APIFieldMapping 里这几列的名字与我们的键名完全不同，不加别名页面格子恒空（2026-11-25 体检发现）
+    &quot;buyer_addr_tel&quot;: &quot;BuyerContact&quot;,        # im_buyeraddress 购买方地址电话
+    &quot;seller_addr_tel&quot;: &quot;Contact&quot;,            # im_saleraddress 销售方地址电话
+    &quot;buyer_bank_account&quot;: &quot;BuyerBankAccount&quot;,  # im_buyerbankno 购买方银行及账号
+    &quot;seller_bank_account&quot;: &quot;BankAccount&quot;,    # im_salerbankno 销售方银行及账号
+}
+_ITEM_ALIAS = {
+    &quot;name&quot;: &quot;Name&quot;, &quot;specification&quot;: &quot;SpecModel&quot;, &quot;unit&quot;: &quot;MeasureUnit&quot;,
+    &quot;quantity&quot;: &quot;Qty&quot;, &quot;price&quot;: &quot;Price&quot;, &quot;total&quot;: &quot;Amount&quot;,
+    &quot;tax_rate&quot;: &quot;TaxRate&quot;, &quot;tax&quot;: &quot;TaxPrice&quot;,
+}
+_TYPE_ALIAS = {
+    # 火车票（tt_*）
+    &quot;10503&quot;: {&quot;TrainUserName&quot;: &quot;name&quot;, &quot;TrainNumber&quot;: &quot;train_number&quot;,
+              &quot;TrainDeparture&quot;: &quot;station_geton&quot;, &quot;TrainDestination&quot;: &quot;station_getoff&quot;},
+    # 飞机行程单（pt_*）
+    &quot;10506&quot;: {&quot;UserName&quot;: &quot;user_name&quot;, &quot;Departure&quot;: &quot;from&quot;, &quot;Destination&quot;: &quot;to&quot;,
+              &quot;TicketPrice&quot;: &quot;fare&quot;, &quot;PrintingSerial&quot;: &quot;number&quot;,
+              &quot;CADevelopmentFund&quot;: &quot;caac_development_fund&quot;},
+    # 机动车（vi_*）
+    &quot;10104&quot;: {&quot;BuyerCompany&quot;: &quot;buyer&quot;, &quot;BuyerTaxCode&quot;: &quot;buyer_tax_id&quot;,
+              &quot;InvoiceCompany&quot;: &quot;seller&quot;, &quot;TaxpayerCode&quot;: &quot;seller_tax_id&quot;,
+              &quot;CarType&quot;: &quot;car_type&quot;, &quot;CarModel&quot;: &quot;car_model&quot;,
+              &quot;CertificateNumber&quot;: &quot;certificate_number&quot;,
+              &quot;VehicleIdentificationCode&quot;: &quot;car_engine_code&quot;,
+              &quot;MachineCode&quot;: &quot;machine_code&quot;},
+    # 二手车（uv_*）
+    &quot;10105&quot;: {&quot;BuyerCompany&quot;: &quot;buyer&quot;, &quot;BuyerTaxCode&quot;: &quot;buyer_tax_id&quot;,
+              &quot;InvoiceCompany&quot;: &quot;seller&quot;, &quot;TaxpayerCode&quot;: &quot;seller_tax_id&quot;,
+              &quot;CarType&quot;: &quot;car_type&quot;, &quot;LicensePlate&quot;: &quot;license_plate&quot;,
+              &quot;RegistrationNumber&quot;: &quot;registration_number&quot;,
+              &quot;VehicleIdentificationCode&quot;: &quot;car_engine_code&quot;},
+}</pre>
+<p>非增值税票种（10200/10500/10503/10505/10506/10507/20105）统一补 <code>items</code> 数组——缺了会被插件映射成 invoicesDetail 为空，confirmInvoice.js 触发 NPE → 前端「调用接口失败！」（2026-11-25 闭环）。</p>
+<h2 id="s7">七、2026-11-26 训练实录：41,180 条语料揪出的 4 个真 bug</h2>
+<p>方法论：筛选 → 字段体检 → 正确性审计（票面证据 vs OCR 输出）→ 聚类 → 修规则 → 部署 → diff 守门。当天 4 次部署，最终正确性审计通过率 <b>98.93%</b>（40,739/41,180），全程 300 条 diff 守门退化 0。</p>
+<table class="t "><thead><tr><th>#</th><th>Bug</th><th>根因</th><th>修复</th><th>版本</th></tr></thead><tbody><tr><td>1</td><td>6 个 PDF 永久 500</td><td>%PDF 头前有空白/二进制填充，9 处 startswith 守卫失效</td><td>_is_pdf() 容错守卫</td><td>f09f48ce</td></tr><tr><td>2</td><td>46 张专票日期缺失</td><td>京东系导出把 开票日期:发票号码:<号码><日期> 全粘连</td><td>发票号码后粘日期兜底</td><td>23c2391f</td></tr><tr><td>3</td><td>数电普票被判成二手车票</td><td>detect_type 裸「二手车」分支被销售方名称污染</td><td>收紧判据（标题短语/老式票特征）</td><td>23c2391f</td></tr><tr><td>4</td><td>30+ 张票日期/购销方匹配失败</td><td>ToUnicode 把 月/日 映射成康熙部首（U+2F49⽉）</td><td>_fix_radicals() 挂 4 个文本出口</td><td>ff7f6c65</td></tr><tr><td>0</td><td>XML/OFD 载体 500</td><td>此前被当图片送 OCR</td><td>XML/OFD 结构化直读分支</td><td>c2c388ef</td></tr></tbody></table>
+<p>典型取证过程（部首 bug）：手工 pdftotext -layout 正常 → 服务内 _pdf_text_layer 为空/字段空 → 对比字节发现 <code>2026年05⽉13⽇</code> 的月是 U+2F49 部首 → 首版只折算补充区 U+2E80–2EFF 无效 → 扩到主区 U+2F00–2FDF → 又发现 pdftotext-stdin 出口漏包 → 4 个出口全部补齐才生效。</p>
+<h2 id="s8">八、质量保障与训练闭环</h2>
+<p>样本池：桌面 <code>prod-formson0822-field0119-近1年原图</code>（41,511 个，筛后 41,180）+ <code>/opt/zmciv-ocr/testfiles</code> 30 文件回归集。</p>
+<table class="t "><thead><tr><th>阶段</th><th>工具</th><th>用法</th></tr></thead><tbody><tr><td>筛选</td><td><code>ego-inv/filter_field0119.py</code></td><td>剔 XML/OFD/重复 → filtered_files.txt</td></tr><tr><td>字段体检</td><td><code>ego-inv/audit_gap.py snapshot|report|diff</code></td><td>snapshot 可断点续跑；diff 作回归守门（原来有值现在变空=退化）</td></tr><tr><td>正确性审计</td><td><code>ego-inv/audit_all_0119.py &lt;out&gt; [limit] [conc] [--files]</code></td><td>票面证据 vs OCR 输出：号码/金额/日期/购销方是否在票面、票种与标题一致；支持断点续跑</td></tr><tr><td>明细审计</td><td><code>ego-inv/audit_items.py / rerun_items.py</code></td><td>明细缺失/列错位/合计不符</td></tr><tr><td>服务器回归</td><td><code>/root/work/ocr_dbg/srv_batch.py</code> + 单测</td><td><code>cd /opt/zmciv-ocr && py312/bin/python -m unittest tests.test_types</code>（13 个）</td></tr><tr><td>XML/OFD 验证</td><td><code>ego-inv/post_deploy_check.py</code></td><td>部署后线上批量验证载体分支</td></tr></tbody></table>
+<div class="warn">铁律：审计与部署严格串行——systemctl restart 会让在途请求全部失败，制造假 ocr_error。单测必须在 /opt/zmciv-ocr 目录跑（tests 包在那里）。</div>
+<h2 id="s9">九、已知边界与遗留</h2>
+<table class="t "><thead><tr><th>项</th><th>说明</th></tr></thead><tbody><tr><td>重度点阵/盖章票</td><td>点阵 0↔8 系统性混淆；金额被章压住 OCR 无法恢复（文件名兜底方案用户已明确暂缓）</td></tr><tr><td>10505 客运票</td><td>号码截断+日期缺（全库仅 7 张，低频遗留）</td></tr><tr><td>10400 财政票据</td><td>收款单位处是红章图像无文本；约 86 张无代码无号码（租车/小票等非票据），未改拒识（避免数据消失感）</td></tr><tr><td>数电票无校验码/地址/开户行</td><td>票面本来就不印，体检里 ~90%+ 缺失属正常，勿当 bug</td></tr><tr><td>/api/psb/pdf 只回第 1 张</td><td>多张合集 PDF 走 PDF 页签只出 1 张；主接口无此问题。修需先考证插件 analysisPDFPSB</td></tr><tr><td>验真</td><td>PSB ValidateCode 留空，由插件 mc_tosystem 策略处理（本地不做票税宝验真）</td></tr></tbody></table>
+<h2 id="s10">十、运维速查</h2>
+<div class="codehead">常用命令</div><pre class="code"># 重启 / 状态
+ssh root@192.168.37.80  systemctl restart zmciv-ocr &amp;&amp; systemctl is-active zmciv-ocr
+# 部署（SFTP 被 chroot 在 /root，必须相对路径）
+python C:/paddle-test/upload_rel.py &lt;本地.py&gt; work/ocr_dbg/x.py
+ssh: cp /root/work/ocr_dbg/x.py /opt/zmciv-ocr/app/extract.py &amp;&amp; systemctl restart zmciv-ocr
+# 回归
+cd /opt/zmciv-ocr &amp;&amp; py312/bin/python -m unittest tests.test_types           # 13 个单测
+py312/bin/python /root/work/ocr_dbg/srv_batch.py /opt/zmciv-ocr/testfiles out.json   # 与 before.json diff
+# 压测（服务端本机跑，客户端走网络会把数字抬上去）
+py312/bin/python /opt/zmciv-ocr/testfiles/bench_server.py
+# 回滚（完善版基线 2026-11-25）
+bash /opt/zmciv-ocr/rollback-wanban.sh     # 或 cp app/extract.py.bak_日期 app/extract.py + restart
+# 排查某张票：/debug/ocr 返回 _text 看引擎到底读了什么
+curl -s http://127.0.0.1:30096/debug/ocr -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;image_data&quot;:&quot;&lt;base64&gt;&quot;}&#x27;</pre>
+<div class="codehead">切换与版本</div><pre class="code"># OA 侧切换私服（SQL，PS_KEY 必须 = &#x27;ocr&#x27;）
+UPDATE LEXMISCIV_PUBLICSETTING SET PS_ADDRESS=&#x27;http://192.168.37.80:30096&#x27;, PS_STATUS=1 WHERE PS_KEY=&#x27;ocr&#x27;;
+# 版本指纹（2026-11-26）
+extract.py ff7f6c65…  main.py ad4be7e0…   paddleocr 2.10.0 / paddlepaddle 3.0.0
+# 回滚备份链
+extract.py.bak_20261126b(c→d→e)  = c2c388ef → 23c2391f → ff7f6c65 各步前版
+bash /opt/zmciv-ocr/rollback-wanban.sh = 回到 2026-11-25 完善版基线</pre></div></body></html>

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+models/
+tools/
+wheels/
+testfiles/
+*.bak
+*.bak_*
+build_context*
+cookies*.json
+audit_*.json
+*.log

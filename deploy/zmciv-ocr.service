@@ -1,0 +1,27 @@
+[Unit]
+Description=Zmciv Invoice OCR (PaddleOCR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/zmciv-ocr
+Environment=OCR_MODEL_DIR=/opt/zmciv-ocr/models
+Environment=OCR_MKLDNN=1
+Environment=OCR_THREADS=4
+Environment=OCR_DET_SIDE=960
+Environment=OCR_REC_BATCH=6
+Environment=OCR_MAX_SIDE=4000
+Environment=OCR_EXTRA_PASS=0
+Environment=OMP_NUM_THREADS=4
+Environment=PYTHONUNBUFFERED=1
+Environment=LOG_LEVEL=INFO
+ExecStart=/opt/zmciv-ocr/py312/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 30096 --workers 4 --limit-max-requests 200
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
