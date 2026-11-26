@@ -23,11 +23,11 @@ pre.code code{background:none;padding:0}
 .toc a{color:#2c6e9e;text-decoration:none}
 .toc a:hover{text-decoration:underline}
 li{margin:3px 0}
-</style></head><body><header><h1>私服 OCR 服务详解（zmciv-ocr @ 192.168.37.80）</h1><div class="meta">版本：extract.py ff7f6c658ad4b27d… · main.py ad4be7e0fafdb949… ｜ paddleocr 2.10.0 / paddlepaddle 3.0.0（PP-OCRv4 mobile） ｜ 生成日期：2026-11-26 ｜ 代码块全部取自线上同版源码</div></header><div class="wrap"><div class="toc"><b>目录</b>：<a href="#s1">一、系统概览</a> · <a href="#s2">二、部署与运行时</a> · <a href="#s3">三、对外接口</a> · <a href="#s4">四、识别管线 recognize()</a> · <a href="#s5">五、票种判定</a> · <a href="#s6">六、字段提取与映射</a> · <a href="#s7">七、2026-11-26 训练实录</a> · <a href="#s8">八、质量保障与训练闭环</a> · <a href="#s9">九、已知边界与遗留</a> · <a href="#s10">十、运维速查</a></div><h2 id="s1">一、系统概览</h2>
+</style></head><body><header><h1>私服 OCR 服务详解（zmciv-ocr @ OCR_HOST）</h1><div class="meta">版本：extract.py ff7f6c658ad4b27d… · main.py ad4be7e0fafdb949… ｜ paddleocr 2.10.0 / paddlepaddle 3.0.0（PP-OCRv4 mobile） ｜ 生成日期：2026-11-26 ｜ 代码块全部取自线上同版源码</div></header><div class="wrap"><div class="toc"><b>目录</b>：<a href="#s1">一、系统概览</a> · <a href="#s2">二、部署与运行时</a> · <a href="#s3">三、对外接口</a> · <a href="#s4">四、识别管线 recognize()</a> · <a href="#s5">五、票种判定</a> · <a href="#s6">六、字段提取与映射</a> · <a href="#s7">七、2026-11-26 训练实录</a> · <a href="#s8">八、质量保障与训练闭环</a> · <a href="#s9">九、已知边界与遗留</a> · <a href="#s10">十、运维速查</a></div><h2 id="s1">一、系统概览</h2>
 <p>私服 OCR（zmciv-ocr）是替代原厂云端 Glority OCR 的本地发票识别服务：<b>PaddleOCR 只负责把图变成文字</b>（检测+识别），<b>发票类型判断、字段提取、明细表格解析全部是代码规则</b>。对外暴露 4 个 HTTP 接口，响应结构与云端 Glority / 票税宝 PSB 完全兼容，OA 协同票据管理插件（zmciv/lexmisciv）只需把 <code>PS_ADDRESS</code> 指过来即可切换，无需改插件逻辑。</p>
-<div class="flow">OA 插件 zmciv（PS_KEY=ocr，PS_ADDRESS=http://192.168.37.80:30096）&nbsp;→&nbsp; <b>FastAPI</b> main.py（4 个端点 + 参数归一）&nbsp;→&nbsp; <b>recognize()</b> extract.py（载体分流：XML / OFD / PDF文本层 / 图片OCR）&nbsp;→&nbsp; PaddleOCR PP-OCRv4 mobile（仅图片路径）+ 规则提取&nbsp;→&nbsp; <b>_normalize_glority_body</b>（details 按插件字段映射输出，大小写别名双写）&nbsp;→&nbsp; 插件确认票据弹窗回填</div>
+<div class="flow">OA 插件 zmciv（PS_KEY=ocr，PS_ADDRESS=http://OCR_HOST:30096）&nbsp;→&nbsp; <b>FastAPI</b> main.py（4 个端点 + 参数归一）&nbsp;→&nbsp; <b>recognize()</b> extract.py（载体分流：XML / OFD / PDF文本层 / 图片OCR）&nbsp;→&nbsp; PaddleOCR PP-OCRv4 mobile（仅图片路径）+ 规则提取&nbsp;→&nbsp; <b>_normalize_glority_body</b>（details 按插件字段映射输出，大小写别名双写）&nbsp;→&nbsp; 插件确认票据弹窗回填</div>
 <h3>1.1 环境矩阵</h3>
-<table class="t "><thead><tr><th>环境</th><th>形态</th><th>地址 / 位置</th><th>状态</th></tr></thead><tbody><tr><td>生产 OCR（现役）</td><td>Ubuntu 26.04 · 32C/32G · conda py3.12</td><td>192.168.37.80:30096，<code>/opt/zmciv-ocr</code>，systemd <code>zmciv-ocr</code></td><td>在线，本文档所述版本</td></tr><tr><td>OA 测试机便携包</td><td>Windows 便携包（Python 3.12 + poppler + models）</td><td>192.168.13.145 <code>C:\zmciv-ocr</code>，计划任务 zmciv-ocr</td><td>备选，本机 1 vCPU 不推荐长期用</td></tr><tr><td>OA 生产机</td><td>同便携包 + 授权 jar（v4 部署包）</td><td>192.168.0.134</td><td>部署物料已备</td></tr><tr><td>旧 K8S v2（RapidOCR）</td><td>Deployment invoice-ocr-v2</td><td>192.168.37.133:30096</td><td>已被 37.80 取代</td></tr></tbody></table>
+<table class="t "><thead><tr><th>环境</th><th>形态</th><th>地址 / 位置</th><th>状态</th></tr></thead><tbody><tr><td>生产 OCR（现役）</td><td>Ubuntu 26.04 · 32C/32G · conda py3.12</td><td>OCR_HOST:30096，<code>/opt/zmciv-ocr</code>，systemd <code>zmciv-ocr</code></td><td>在线，本文档所述版本</td></tr><tr><td>OA 测试机便携包</td><td>Windows 便携包（Python 3.12 + poppler + models）</td><td>OA_TEST <code>C:\zmciv-ocr</code>，计划任务 zmciv-ocr</td><td>备选，本机 1 vCPU 不推荐长期用</td></tr><tr><td>OA 生产机</td><td>同便携包 + 授权 jar（v4 部署包）</td><td>OA_PROD</td><td>部署物料已备</td></tr><tr><td>旧 K8S v2（RapidOCR）</td><td>Deployment invoice-ocr-v2</td><td>OLD_K8S:30096</td><td>已被 37.80 取代</td></tr></tbody></table>
 <p>当前版本指纹：<code>extract.py = ff7f6c658ad4b27d…</code>，<code>main.py = ad4be7e0fafdb949…</code>（paddleocr 2.10.0 + paddlepaddle 3.0.0，PP-OCRv4 mobile det/rec）。</p>
 <h2 id="s2">二、部署与运行时（37.80 实录）</h2>
 <p>服务以 systemd 常驻，unit 文件全文如下（<code>/etc/systemd/system/zmciv-ocr.service</code>）：</p>
@@ -59,7 +59,7 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target</pre><div class="codenote">⚠️ --limit-max-requests 200 是计划内 worker 回收：日志出现 Child process died + Started server process 属正常轮换，不是崩溃。</div>
 <h3>2.1 关键环境变量语义（extract.py 读取）</h3>
-<table class="t "><thead><tr><th>变量</th><th>作用</th><th>默认</th></tr></thead><tbody><tr><td>OCR_MKLDNN</td><td>Paddle MKLDNN 加速，<b>性能核心开关</b></td><td>关</td></tr><tr><td>OCR_THREADS / OMP_NUM_THREADS</td><td>单请求推理线程数；实测 12worker×2线程 吞吐减半，4×4 最优</td><td>4</td></tr><tr><td>OCR_MAX_SIDE</td><td>图片统一限边长，防大像素手机照撑爆内存</td><td>3000</td></tr><tr><td>OCR_DET_SIDE / OCR_REC_BATCH</td><td>检测边长 / 识别批大小</td><td>960 / 6</td></tr><tr><td>OCR_DET_MODEL_DIR / OCR_REC_MODEL_DIR</td><td>模型覆盖（A/B 用，server 模型实测更差已回滚 mobile）</td><td>mobile</td></tr><tr><td>OCR_OUR_COMPANY</td><td>自家单位名（判购买方/销售方方向，默认“万事达”）</td><td>万事达</td></tr><tr><td>OCR_USE_CLS / OCR_DET_THRESH / OCR_UNCLIP_RATIO</td><td>检测参数 A/B（实测五组无收益，保持默认）</td><td>—</td></tr></tbody></table>
+<table class="t "><thead><tr><th>变量</th><th>作用</th><th>默认</th></tr></thead><tbody><tr><td>OCR_MKLDNN</td><td>Paddle MKLDNN 加速，<b>性能核心开关</b></td><td>关</td></tr><tr><td>OCR_THREADS / OMP_NUM_THREADS</td><td>单请求推理线程数；实测 12worker×2线程 吞吐减半，4×4 最优</td><td>4</td></tr><tr><td>OCR_MAX_SIDE</td><td>图片统一限边长，防大像素手机照撑爆内存</td><td>3000</td></tr><tr><td>OCR_DET_SIDE / OCR_REC_BATCH</td><td>检测边长 / 识别批大小</td><td>960 / 6</td></tr><tr><td>OCR_DET_MODEL_DIR / OCR_REC_MODEL_DIR</td><td>模型覆盖（A/B 用，server 模型实测更差已回滚 mobile）</td><td>mobile</td></tr><tr><td>OCR_OUR_COMPANY</td><td>自家单位名（判购买方/销售方方向，默认“XX公司”）</td><td>XX公司</td></tr><tr><td>OCR_USE_CLS / OCR_DET_THRESH / OCR_UNCLIP_RATIO</td><td>检测参数 A/B（实测五组无收益，保持默认）</td><td>—</td></tr></tbody></table>
 <h3>2.2 内存治理</h3><ul><li>Paddle 每 worker 的内存池随不同图尺寸持续增长 → <b>worker 越少 + 回收越勤越稳</b>，定稿 4 worker × 200 请求。</li><li>26 页扫描件全流程峰值曾 29.5G 被 OOM kill（日志只有 <code>Child process died</code> 无 traceback）→ 已加 4G swapfile + 重扫描闸 <code>_heavy_scan_slot()</code>。</li><li>判断内存问题的口径：只有 dmesg 出现 <code>Out of memory: Killed process</code> 才是真 OOM。</li></ul>
 <h2 id="s3">三、对外接口（main.py）</h2>
 <table class="t "><thead><tr><th>端点</th><th>方法</th><th>调用方</th><th>说明</th></tr></thead><tbody><tr><td><code>/v1/item/get_multiple_items_info</code></td><td>POST</td><td>识别弹窗图片流 discernFile→getOcrMap</td><td><b>主接口</b>，body=<code>{"image_data": base64}</code>，返回 Glority 兼容 identify_results 数组（多张）</td></tr><tr><td><code>/v1/item/get_item_info</code></td><td>POST</td><td>旧单票链路</td><td>同上，取首张</td></tr><tr><td><code>/api/psb/pdf</code></td><td>POST</td><td>PDF 页签 analysisPDF→analysisPDFPSB</td><td>PSB 兼容封套，<b>当前只回第 1 张（遗留）</b></td></tr><tr><td><code>/debug/ocr</code></td><td>POST</td><td>调试</td><td>额外返回 <code>_text</code>（OCR 原文/文本层），排查识别问题必备</td></tr><tr><td><code>/healthz</code></td><td>GET</td><td>探活</td><td>—</td></tr></tbody></table>
@@ -371,7 +371,7 @@ async def debug_ocr(req: OcrRequest):
                      and not re.search(r&quot;入口|出口|收费站|通行日期|地址|银行&quot;, t)
                      and not re.fullmatch(r&quot;[壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整零]+&quot;, t)]
         buyer = seller = buyer_tax = seller_tax = &quot;&quot;
-        ours = (os.getenv(&quot;OCR_OUR_COMPANY&quot;) or &quot;万事达&quot;).strip()
+        ours = (os.getenv(&quot;OCR_OUR_COMPANY&quot;) or &quot;XX公司&quot;).strip()
         if len(companies) &gt;= 2:
             if ours and any(ours in c for c in companies):
                 buyer = next(c for c in companies if ours in c)
@@ -810,7 +810,7 @@ _TYPE_ALIAS = {
 <table class="t "><thead><tr><th>项</th><th>说明</th></tr></thead><tbody><tr><td>重度点阵/盖章票</td><td>点阵 0↔8 系统性混淆；金额被章压住 OCR 无法恢复（文件名兜底方案用户已明确暂缓）</td></tr><tr><td>10505 客运票</td><td>号码截断+日期缺（全库仅 7 张，低频遗留）</td></tr><tr><td>10400 财政票据</td><td>收款单位处是红章图像无文本；约 86 张无代码无号码（租车/小票等非票据），未改拒识（避免数据消失感）</td></tr><tr><td>数电票无校验码/地址/开户行</td><td>票面本来就不印，体检里 ~90%+ 缺失属正常，勿当 bug</td></tr><tr><td>/api/psb/pdf 只回第 1 张</td><td>多张合集 PDF 走 PDF 页签只出 1 张；主接口无此问题。修需先考证插件 analysisPDFPSB</td></tr><tr><td>验真</td><td>PSB ValidateCode 留空，由插件 mc_tosystem 策略处理（本地不做票税宝验真）</td></tr></tbody></table>
 <h2 id="s10">十、运维速查</h2>
 <div class="codehead">常用命令</div><pre class="code"># 重启 / 状态
-ssh root@192.168.37.80  systemctl restart zmciv-ocr &amp;&amp; systemctl is-active zmciv-ocr
+ssh root@OCR_HOST  systemctl restart zmciv-ocr &amp;&amp; systemctl is-active zmciv-ocr
 # 部署（SFTP 被 chroot 在 /root，必须相对路径）
 python C:/paddle-test/upload_rel.py &lt;本地.py&gt; work/ocr_dbg/x.py
 ssh: cp /root/work/ocr_dbg/x.py /opt/zmciv-ocr/app/extract.py &amp;&amp; systemctl restart zmciv-ocr
@@ -824,7 +824,7 @@ bash /opt/zmciv-ocr/rollback-wanban.sh     # 或 cp app/extract.py.bak_日期 ap
 # 排查某张票：/debug/ocr 返回 _text 看引擎到底读了什么
 curl -s http://127.0.0.1:30096/debug/ocr -H &#x27;Content-Type: application/json&#x27; -d &#x27;{&quot;image_data&quot;:&quot;&lt;base64&gt;&quot;}&#x27;</pre>
 <div class="codehead">切换与版本</div><pre class="code"># OA 侧切换私服（SQL，PS_KEY 必须 = &#x27;ocr&#x27;）
-UPDATE LEXMISCIV_PUBLICSETTING SET PS_ADDRESS=&#x27;http://192.168.37.80:30096&#x27;, PS_STATUS=1 WHERE PS_KEY=&#x27;ocr&#x27;;
+UPDATE LEXMISCIV_PUBLICSETTING SET PS_ADDRESS=&#x27;http://OCR_HOST:30096&#x27;, PS_STATUS=1 WHERE PS_KEY=&#x27;ocr&#x27;;
 # 版本指纹（2026-11-26）
 extract.py ff7f6c65…  main.py ad4be7e0…   paddleocr 2.10.0 / paddlepaddle 3.0.0
 # 回滚备份链

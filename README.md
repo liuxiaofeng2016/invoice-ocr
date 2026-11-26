@@ -50,6 +50,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 30096 --workers 4
 curl -s http://127.0.0.1:30096/healthz
 ```
 
+**购买方/销售方方向识别**：设置环境变量 `OCR_OUR_COMPANY=贵司单位名`（多个用逗号分隔）；未设置时按票面出现顺序判方向。
+
 OA 侧切换（SQL，`PS_KEY` 必须 = `'ocr'`）：
 
 ```sql

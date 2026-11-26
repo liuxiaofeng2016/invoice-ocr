@@ -612,7 +612,7 @@ def _extract_vat(text: str, lines: List[Line], type_code: str,
         pairs.append((names[i] if i < len(names) else None,
                       tax_ids[i] if i < len(tax_ids) else None))
     # 自家单位关键词（env OCR_OUR_COMPANY，逗号分隔）：命中者判为购买方，其余为销售方
-    ours = [k for k in os.getenv("OCR_OUR_COMPANY", "万事达").split(",") if k]
+    ours = [k for k in os.getenv("OCR_OUR_COMPANY", "").split(",") if k]  # 生产部署请设置 OCR_OUR_COMPANY=贵司单位名(多个逗号分隔)
     buyer_idx = next((i for i, (n, _x) in enumerate(pairs)
                       if n and any(k in n for k in ours)), 0)
     seller_idx = next((i for i in range(len(pairs)) if i != buyer_idx), None)
@@ -2934,7 +2934,7 @@ def _extract_ofd_invoice(data: bytes) -> Optional[dict]:
                      and not re.search(r"入口|出口|收费站|通行日期|地址|银行", t)
                      and not re.fullmatch(r"[壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整零]+", t)]
         buyer = seller = buyer_tax = seller_tax = ""
-        ours = (os.getenv("OCR_OUR_COMPANY") or "万事达").strip()
+        ours = (os.getenv("OCR_OUR_COMPANY") or "").strip()  # 生产部署请设置 OCR_OUR_COMPANY=贵司单位名
         if len(companies) >= 2:
             if ours and any(ours in c for c in companies):
                 buyer = next(c for c in companies if ours in c)
